@@ -1,4 +1,5 @@
 #include "MyMesh.h"
+#include <helpers/BatteryHelpers.h>
 
 #define REPLY_DELAY_MILLIS          1500
 #define PUSH_NOTIFY_DELAY_MILLIS    2000
@@ -163,7 +164,19 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     uint8_t perm_mask = ~(payload[1]); // NEW: first reserved byte (of 4), is now inverse mask to apply to permissions
 
     telemetry.reset();
-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+    uint16_t battMilliVolts = board.getBattMilliVolts();
+    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)battMilliVolts / 1000.0f);
+    // Add battery percentage using Li-ion discharge curve (3.3V - 4.1V)
+    uint8_t battPercent = getBatteryPercentageFromVoltage(battMilliVolts);
+    telemetry.addPercentage(TELEM_CHANNEL_SELF, battPercent);
+    
+    // Add battery time estimates using percentage-based rate (better prediction)
+    uint16_t tte = estimateTimeToEmpty(battPercent);
+    uint16_t ttf = estimateTimeToFull(battPercent);
+    // Pack both values into a generic sensor (4 bytes): TTE (2 bytes) | TTF (2 bytes)
+    uint32_t packed_time = ((uint32_t)tte << 16) | ttf;
+    telemetry.addGenericSensor(TELEM_CHANNEL_SELF, packed_time);
+    
     // query other sensors -- target specific
     if ((sender->permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_GUEST) {
       perm_mask = 0x00;  // just base telemetry allowed
@@ -807,6 +820,14 @@ bool MyMesh::saveFilter(ClientInfo* client) {
 
 void MyMesh::loop() {
   mesh::Mesh::loop();
+
+  // Update battery voltage tracking for time estimation
+  static uint32_t last_battery_tracking_time = 0;
+  uint32_t now = millis();
+  if (now - last_battery_tracking_time >= 60000) {  // Update every minute
+    updateBatteryVoltageTracking(board.getBattMilliVolts(), now);
+    last_battery_tracking_time = now;
+  }
 
   if (millisHasNowPassed(next_push) && acl.getNumClients() > 0) {
     // check for ACK timeouts

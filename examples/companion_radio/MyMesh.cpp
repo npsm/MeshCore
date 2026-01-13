@@ -2,6 +2,7 @@
 
 #include <Arduino.h> // needed for PlatformIO
 #include <Mesh.h>
+#include <helpers/BatteryHelpers.h>
 
 #define CMD_APP_START                 1
 #define CMD_SEND_TXT_MSG              2
@@ -514,7 +515,19 @@ uint8_t MyMesh::onContactRequest(const ContactInfo &contact, uint32_t sender_tim
 
     if (permissions & TELEM_PERM_BASE) { // only respond if base permission bit is set
       telemetry.reset();
-      telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+      uint16_t battMilliVolts = board.getBattMilliVolts();
+      telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)battMilliVolts / 1000.0f);
+      // Add battery percentage using Li-ion discharge curve (3.3V - 4.1V)
+      uint8_t battPercent = getBatteryPercentageFromVoltage(battMilliVolts);
+      telemetry.addPercentage(TELEM_CHANNEL_SELF, battPercent);
+      
+      // Add battery time estimates using percentage-based rate (better prediction)
+      uint16_t tte = estimateTimeToEmpty(battPercent);
+      uint16_t ttf = estimateTimeToFull(battPercent);
+      // Pack both values into a generic sensor (4 bytes): TTE (2 bytes) | TTF (2 bytes)
+      uint32_t packed_time = ((uint32_t)tte << 16) | ttf;
+      telemetry.addGenericSensor(TELEM_CHANNEL_SELF, packed_time);
+      
       // query other sensors -- target specific
       sensors.querySensors(permissions, telemetry);
 
@@ -1380,7 +1393,19 @@ void MyMesh::handleCmdFrame(size_t len) {
     }
   } else if (cmd_frame[0] == CMD_SEND_TELEMETRY_REQ && len == 4) {  // 'self' telemetry request
     telemetry.reset();
-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+    uint16_t battMilliVolts = board.getBattMilliVolts();
+    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)battMilliVolts / 1000.0f);
+    // Add battery percentage using Li-ion discharge curve (3.3V - 4.1V)
+    uint8_t battPercent = getBatteryPercentageFromVoltage(battMilliVolts);
+    telemetry.addPercentage(TELEM_CHANNEL_SELF, battPercent);
+    
+    // Add battery time estimates using percentage-based rate (better prediction)
+    uint16_t tte = estimateTimeToEmpty(battPercent);
+    uint16_t ttf = estimateTimeToFull(battPercent);
+    // Pack both values into a generic sensor (4 bytes): TTE (2 bytes) | TTF (2 bytes)
+    uint32_t packed_time = ((uint32_t)tte << 16) | ttf;
+    telemetry.addGenericSensor(TELEM_CHANNEL_SELF, packed_time);
+    
     // query other sensors -- target specific
     sensors.querySensors(0xFF, telemetry);
 
@@ -1876,6 +1901,14 @@ void MyMesh::checkSerialInterface() {
 
 void MyMesh::loop() {
   BaseChatMesh::loop();
+
+  // Update battery voltage tracking for time estimation
+  static uint32_t last_battery_tracking_time = 0;
+  uint32_t now = millis();
+  if (now - last_battery_tracking_time >= 60000) {  // Update every minute
+    updateBatteryVoltageTracking(board.getBattMilliVolts(), now);
+    last_battery_tracking_time = now;
+  }
 
   if (_cli_rescue) {
     checkCLIRescueCmd();

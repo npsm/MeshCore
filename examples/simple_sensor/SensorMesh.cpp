@@ -1,4 +1,5 @@
 #include "SensorMesh.h"
+#include <helpers/BatteryHelpers.h>
 
 /* ------------------------------ Config -------------------------------- */
 
@@ -177,7 +178,19 @@ uint8_t SensorMesh::handleRequest(uint8_t perms, uint32_t sender_timestamp, uint
     uint8_t perm_mask = ~(payload[0]);    // NEW: first reserved byte (of 4), is now inverse mask to apply to permissions
 
     telemetry.reset();
-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+    uint16_t battMilliVolts = board.getBattMilliVolts();
+    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)battMilliVolts / 1000.0f);
+    // Add battery percentage using Li-ion discharge curve (3.3V - 4.1V)
+    uint8_t battPercent = getBatteryPercentageFromVoltage(battMilliVolts);
+    telemetry.addPercentage(TELEM_CHANNEL_SELF, battPercent);
+    
+    // Add battery time estimates (time-to-empty and time-to-full in minutes)
+    uint16_t tte = estimateTimeToEmpty(battMilliVolts);
+    uint16_t ttf = estimateTimeToFull(battMilliVolts);
+    // Pack both values into a generic sensor (4 bytes): TTE (2 bytes) | TTF (2 bytes)
+    uint32_t packed_time = ((uint32_t)tte << 16) | ttf;
+    telemetry.addGenericSensor(TELEM_CHANNEL_SELF, packed_time);
+    
     // query other sensors -- target specific
     sensors.querySensors(0xFF & perm_mask, telemetry);  // allow all telemetry permissions for admin or guest
     // TODO: let requester know permissions they have:  telemetry.addPresence(TELEM_CHANNEL_SELF, perms);
@@ -863,6 +876,14 @@ bool  SensorMesh::getGPS(uint8_t channel, float& lat, float& lon, float& alt) {
 void SensorMesh::loop() {
   mesh::Mesh::loop();
 
+  // Update battery voltage tracking for time estimation
+  static uint32_t last_battery_tracking_time = 0;
+  uint32_t now = millis();
+  if (now - last_battery_tracking_time >= 60000) {  // Update every minute
+    updateBatteryVoltageTracking(board.getBattMilliVolts(), now);
+    last_battery_tracking_time = now;
+  }
+
   if (next_flood_advert && millisHasNowPassed(next_flood_advert)) {
     mesh::Packet* pkt = createSelfAdvert();
     if (pkt) sendFlood(pkt);
@@ -891,7 +912,19 @@ void SensorMesh::loop() {
   uint32_t curr = getRTCClock()->getCurrentTime();
   if (curr >= last_read_time + SENSOR_READ_INTERVAL_SECS) {
     telemetry.reset();
-    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+    uint16_t battMilliVolts = board.getBattMilliVolts();
+    telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)battMilliVolts / 1000.0f);
+    // Add battery percentage using Li-ion discharge curve (3.3V - 4.1V)
+    uint8_t battPercent = getBatteryPercentageFromVoltage(battMilliVolts);
+    telemetry.addPercentage(TELEM_CHANNEL_SELF, battPercent);
+    
+    // Add battery time estimates using percentage-based rate (better prediction)
+    uint16_t tte = estimateTimeToEmpty(battPercent);
+    uint16_t ttf = estimateTimeToFull(battPercent);
+    // Pack both values into a generic sensor (4 bytes): TTE (2 bytes) | TTF (2 bytes)
+    uint32_t packed_time = ((uint32_t)tte << 16) | ttf;
+    telemetry.addGenericSensor(TELEM_CHANNEL_SELF, packed_time);
+    
     // query other sensors -- target specific
     sensors.querySensors(0xFF, telemetry);  // allow all telemetry permissions
 
